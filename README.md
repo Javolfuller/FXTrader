@@ -1,5 +1,3 @@
-Got it—GitHub shows it scrambled when the Markdown isn’t formatted cleanly. Here’s a **clean, GitHub‑friendly README** with a proper tree block so it renders correctly:
-
 ```markdown
 # Forex Algo Trader
 
