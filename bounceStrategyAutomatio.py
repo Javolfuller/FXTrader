@@ -15,8 +15,9 @@ import configparser
 from decimal import Decimal
 from datetime import date, datetime
 from oandapyV20.endpoints import orders
-from forexBotUtil.utilities import (get_candles2, get_active_exit_model_for_production, get_active_entry_model_for_production,
-                                    feature_selection, generate_position_size, generate_forex_order, api)
+import oandapyV20.endpoints.accounts as accounts
+from forexBotUtil.utilities import (get_candles, get_active_exit_model_for_production, get_active_entry_model_for_production,
+                                    feature_selection, position_size_units, generate_forex_order, get_fill_price,api, accountID)
 
 # Load config file
 config = configparser.ConfigParser()
@@ -33,7 +34,7 @@ strategy = 'bounce'
 ################### Step 1. Data Collection and Prep ###################
 ########################################################################
 
-data = get_candles2(data_lookback_in_hours=18, candle_type_in_mins=10)
+data = get_candles(data_lookback_in_hours=18, candle_type_in_mins=10)
 file_path = f"results_data/FOREX_MARKET_DATA_{strategy.upper()}_{date.today()}.xlsx"
 features = feature_selection(data)
 
@@ -54,7 +55,7 @@ while True:
     entry_model, entry_model_path = get_active_entry_model_for_production(strategy)
     entry_model.set_params(n_jobs=1)
     position = int(entry_model.predict(current_candle[features])[0]) # Get Classification Prediction
-    order_list = api.request(orders.OrderList(accountID)) # Check account for active trades
+    # order_list = api.request(orders.OrderList(accountID)) # Check account for active trades # <--------- ADD back to logic after testing
 
     # output
     current_candle['entry_model_used'] = entry_model_path
@@ -73,10 +74,6 @@ while True:
         stop_loss_model.set_params(n_jobs=1)
         pos = 'buy'
 
-        del take_profit_model
-        del stop_loss_model
-        gc.collect()
-
     elif position == 2:
 
         # Get Exit model for sell position
@@ -86,26 +83,18 @@ while True:
         stop_loss_model.set_params(n_jobs=1)
         pos = 'sell'
 
-        del take_profit_model
-        del stop_loss_model
-        gc.collect()
 
-    if position == 0 :#or len(order_list['orders']) > 0:
-
-        # Hold, no predictions
-        tp_model_path = np.nan
-        sl_model_path = np.nan
-        tk_pred = np.nan
-        sl_pred = np.nan
-        pos = 'hold'
-        pos_size = np.nan
-
-    else:
+    if position in (1, 2) : #or len(order_list['orders']) < 1:
 
         # Predictions
         tk_pred = float(np.expm1(take_profit_model.predict(current_candle[features]))[0])
         sl_pred = float(np.expm1(stop_loss_model.predict(current_candle[features]))[0])
         cc_close = float(current_candle['mid.c'].iloc[0])
+
+        # Delete for cpu
+        del take_profit_model
+        del stop_loss_model
+        gc.collect()
 
         # Calibrate predictions
         if pos == "buy":
@@ -116,8 +105,12 @@ while True:
             tk_pred = min(tk_pred, cc_close - 0.00035)
             sl_pred = max(sl_pred, cc_close + 0.0002)
 
+        # Grab account balance
+        r = accounts.AccountDetails(accountID)
+        acc_bal = float(api.request(r)['account']['balance'])
+
         # Generate Position Size
-        pos_size = int(generate_position_size(float(tk_pred), cc_close))
+        pos_size, lot_size, risk_usd, pip_value_per_unit_usd, risk_pct = position_size_units(cc_close, float(sl_pred), account_balance=acc_bal)
 
         # convert to native types + round
         tk_pred = Decimal(str(tk_pred)).quantize(Decimal("0.00001"))
@@ -127,15 +120,60 @@ while True:
         order = generate_forex_order(position=pos, position_size=pos_size,
                                     take_profit=tk_pred, stop_loss=sl_pred)
 
+        # Get order & market order information was filled on
+        entry_price = get_fill_price(order)
+        units = float(order["orderCreateTransaction"]["units"]) if "orderCreateTransaction" in order else np.nan # <-- Just incase market isnt filled
+        order_id = order["orderCreateTransaction"]["id"] if "orderCreateTransaction" in order else np.nan # <-- Just incase market isnt filled
+        pip_value_usd = pip_value_per_unit_usd * abs(units)
+        tp_distance = abs(entry_price - float(tk_pred)) / 0.0001 if entry_price else np.nan # <-- Just incase market isnt filled
+        sl_distance = abs(entry_price - float(sl_pred)) / 0.0001 if entry_price else np.nan
+
         print(f"Trade entered for trade: {strategy} at {datetime.now()} - Positioin: {pos} - Candle trigger: {current_candle['mid.c'].iloc[0]} - Take Profit: {tk_pred} - Stop Loss: {sl_pred} - Position Size: {pos_size} ")
         print("")
 
+    else:
+        # Hold, no predictions
+        r = accounts.AccountDetails(accountID)
+
+        cc_close = np.nan
+        tp_model_path = np.nan
+        sl_model_path = np.nan
+        tk_pred = np.nan
+        sl_pred = np.nan
+        pos = 'hold'
+        pos_size = np.nan
+        acc_bal = float(api.request(r)['account']['balance'])
+        order_id = np.nan
+        risk_pct = np.nan
+        risk_usd = np.nan
+        lot_size = np.nan
+        units = np.nan
+        entry_price = np.nan
+        tp_distance = np.nan
+        sl_distance = np.nan
+        pip_value_usd = np.nan
+
     # Output Columns
+    current_candle['candle_trigger'] = cc_close
     current_candle['tp_model_used'] = tp_model_path
     current_candle['sl_model_used'] = sl_model_path
-    current_candle['take_profit'] = tk_pred
-    current_candle['stop_loss'] = sl_pred
-    current_candle['position_size'] = pos_size
+    current_candle['intended_take_profit'] = tk_pred
+    current_candle['intended_stop_loss'] = sl_pred
+    current_candle['intended_position_size'] = pos_size # <-- calculated in function
+    current_candle['acc_balance_bf_entry'] = acc_bal
+    current_candle['order_id'] = order_id
+    current_candle['risk_pct'] = risk_pct
+    current_candle['risk_usd'] = risk_usd
+    current_candle['lot_size'] = lot_size
+    current_candle['position_size'] = units # <-- actual position size from order
+    current_candle['entry_price'] = entry_price
+    current_candle['expected_tp_distance'] = tp_distance if entry_price else np.nan # <-- Just incase market isnt filled
+    current_candle['expected_sl_distance'] = sl_distance if entry_price else np.nan # <-- Just incase market isnt filled
+    current_candle['pip_value_usd'] = pip_value_usd
+    current_candle['expected_gain'] = tp_distance * pip_value_usd if entry_price else np.nan # <-- Just incase market isnt filled
+    current_candle['expected_loss'] = sl_distance * pip_value_usd if entry_price else np.nan # <-- Just incase market isnt filled
+    current_candle['slippage'] = abs(entry_price - cc_close) if entry_price else np.nan
+
 
     ###############################################################
     ################### Step 3. Output Results ####################
@@ -169,7 +207,7 @@ while True:
 
     last_candle = current_candle['datetime'].iloc[0]
     try:
-        data = get_candles2(data_lookback_in_hours=18, candle_type_in_mins=10)
+        data = get_candles(data_lookback_in_hours=18, candle_type_in_mins=10)
     except Exception as e:
         print(f"get_canldes failed {strategy}")
         raise

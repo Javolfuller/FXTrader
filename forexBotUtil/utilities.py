@@ -5,6 +5,7 @@ import pytz
 import talib
 import joblib
 import optuna
+from time import sleep
 from scipy import stats
 import numpy as np
 import pandas as pd
@@ -12,6 +13,8 @@ import configparser
 import pymannkendall as mk
 from oandapyV20 import API
 from datetime import datetime, timezone
+from oandapyV20.exceptions import V20Error
+import oandapyV20.endpoints.trades as trades
 from xgboost import XGBClassifier, XGBRegressor
 from dateutil.relativedelta import relativedelta
 from sklearn.model_selection import train_test_split
@@ -306,7 +309,7 @@ def feature_selection (df, exclude_list=None):
 
 def encode_completed_candles(df, completed_candle_col):
     df = df.copy()
-    df['complete_encoded'] = df['complete'].map({True: 0, False: 1})
+    df['complete_encoded'] = df[completed_candle_col].map({True: 0, False: 1})
 
     return df
 
@@ -615,8 +618,19 @@ def get_candles(data_lookback_in_hours, candle_type_in_mins, exclude_targets=Tru
 
     look_back = int(np.ceil(data_lookback_in_hours * 60 / candle_type_in_mins))
 
+    # retry wrapper
+    for i in range(3):
+        try:
+            raw = api.request(r)
+            break
+        except V20Error as e:
+            print(f"Oanda error (attempt {i+1}/3): {e}")
+            sleep(5 * (i + 1))
+    else:
+        raise
+
     # Convert data and establish inidcators and analysis
-    data = convert_candles_to_dataframe(api.request(r))[-look_back:]
+    data = convert_candles_to_dataframe(raw)[-look_back:]
 
     data['custom_id'] = data.apply(lambda x: uuid.uuid4(), axis=1)
     # Label Encoding
@@ -933,34 +947,65 @@ def exit_strategy_tuning (df, strategy, target_col, position_encoded, current_be
 
     return candidate_params, best_params, baseline_mae > candidate_mae
 
-def generate_position_size(stop, latest_close, *rate, acc_balance=1000, risk=.002, lot_size=1000, same_as_counter=True, same_as_base=False):
-    '''this function should get the instrument to better calculate position size
-      This function may need to return the margin amount in currency
-      latest close my be entry price as well'''
+def position_size_units(
+    entry_price,
+    stop_price,
+    instrument="EUR_USD",
+    account_balance=1000.0,
+    risk_pct=0.002,
+    lot_size=1000,
+    fx_rate_to_usd=None
+):
+    """
+    Returns position size in *units* (what Oanda expects).
 
-    # Data type guard rail
-    stop = float(stop)
-    latest_close = float(latest_close)
+    Notes:
+    - `risk_pct` is fraction of account balance you are willing to lose.
+    - `lot_size` lets you round the final units to a flexible trade size.
+    - For USD account:
+        * If USD is quote (EUR/USD), pip value in USD is straightforward.
+        * If USD is base (USD/JPY), pip value depends on price.
+        * If USD is neither (EUR/GBP), you need fx_rate_to_usd for the quote currency.
+    """
 
-    if same_as_counter and same_as_base:
-            raise ValueError("Account currency can't be both base and counter.")
+    entry_price = float(entry_price)
+    stop_price = float(stop_price)
 
-    if same_as_counter:
-        # Counter currency is same as account
-        stop_in_pips = int(str(round(abs(latest_close - stop),4)).split('.')[1])
-        risk_in_currency = acc_balance * risk
-        per_pip = risk_in_currency/stop_in_pips
-        max_position_size = per_pip * lot_size
-        return int(max_position_size)
+    # Risk in USD
+    risk_usd = account_balance * risk_pct
 
-    elif same_as_base:
-        # Base currency is same as account
-        stop_in_pips = int(str(round(abs(latest_close - stop),4)).split('.')[1])
-        risk_in_currency = acc_balance * risk
-        risk_in_currency = (rate/1) * risk_in_currency
-        per_pip = risk_in_currency/stop_in_pips
-        max_position_size = per_pip * lot_size
-        return int(max_position_size)
+    # Pip size (JPY pairs use 0.01)
+    pip_size = 0.01 if instrument.endswith("JPY") else 0.0001
+
+    # Stop distance in pips
+    stop_pips = abs(entry_price - stop_price) / pip_size
+    if stop_pips == 0:
+        raise ValueError("Stop distance is zero.")
+
+    # Figure out pip value per unit (in USD)
+    base, quote = instrument.split("_")
+
+    if quote == "USD":
+        # EUR/USD, GBP/USD etc.
+        pip_value_per_unit_usd = pip_size
+
+    elif base == "USD":
+        # USD/JPY etc. USD is base, pip value depends on price
+        pip_value_per_unit_usd = pip_size / entry_price
+
+    else:
+        # Crosses like EUR/GBP: convert quote currency pip value to USD
+        if fx_rate_to_usd is None:
+            raise ValueError("fx_rate_to_usd required for non-USD crosses.")
+        pip_value_per_unit_usd = pip_size * fx_rate_to_usd
+
+    # Units required to match the risk
+    units = risk_usd / (stop_pips * pip_value_per_unit_usd)
+
+    # Round to your lot_size granularity
+    units = int(units // lot_size * lot_size) # <---"//" divides and rounds down
+
+    return max(units, lot_size), lot_size, risk_usd, pip_value_per_unit_usd, risk_pct  # ensures minimum size
 
 def generate_forex_order(position, position_size, take_profit, stop_loss, instrument="EUR_USD", entry_price=None):
     '''Keep in mind, if there are multiple positions opened opened for a single pair (in the same direction)
@@ -1000,3 +1045,51 @@ def generate_forex_order(position, position_size, take_profit, stop_loss, instru
     api.request(order_request)
 
     return order_request.response
+
+def get_fill_price(order_response):
+    # order_response is the dict returned by Oanda
+    fill = order_response.get("orderFillTransaction")
+    if not fill:
+        return None  # not filled immediately
+
+    # primary fill price
+    price = fill.get("price")
+    if price:
+        return float(price)
+
+    # fallback (sometimes nested)
+    trade_opened = fill.get("tradeOpened", {})
+    price = trade_opened.get("price")
+    return float(price) if price else None
+
+def convert_position_to_usd(units_eur, price, instrument='eur_usd', lot_size=1000):
+    """Convert EUR units to USD notional for EUR/USD."""
+    if instrument.lower() == 'eur_usd':
+        return (float(units_eur) * float(price))
+    else:
+        print("Cannot convert instruemnt provided: {}")
+
+def get_entry_exit_times(order_id):
+    # 1) Order details
+    r = orders.OrderDetails(accountID=accountID, orderID=order_id)
+    api.request(r)
+    order = r.response["order"]
+
+    entry_time = order.get("filledTime")
+    trade_id = order.get("tradeOpenedID")
+
+    # 2) Trade details (exit time lives here)
+    if trade_id:
+        r2 = trades.TradeDetails(accountID=accountID, tradeID=trade_id)
+        api.request(r2)
+        trade = r2.response["trade"]
+        open_time = trade.get("openTime")
+        close_time = trade.get("closeTime")  # only present if closed
+    else:
+        open_time = close_time = None
+
+    entry_time = pd.to_datetime(entry_time, utc=True).tz_convert(None) if entry_time else None
+    open_time = pd.to_datetime(open_time, utc=True).tz_convert(None) if open_time else None
+    close_time = pd.to_datetime(close_time, utc=True).tz_convert(None) if close_time else None
+
+    return pd.Series([entry_time, open_time, close_time])
